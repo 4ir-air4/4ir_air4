@@ -9,6 +9,7 @@
 YOLO 는 '주기장'을 못 찾으므로, 사진에 보이는 자리 수(빈자리 포함)·장소는 버튼을 누르면 Gemini 에게 묻고(ai_stands)
 '서 있는 비행기 ÷ 보이는 자리'(점유율)로 등급을 매긴다.
 """
+import functools
 import hashlib
 from pathlib import Path
 
@@ -138,7 +139,7 @@ def ai_stands(data):
     raise RuntimeError("모든 Gemini 모델이 실패했습니다 (" + ", ".join(failed) + "). 하루 한도를 다 썼거나 사용량이 많은 시간일 수 있습니다.")
 
 
-@st.cache_resource(show_spinner="YOLO 모델을 불러오는 중... (처음 한 번은 내려받기 때문에 조금 걸립니다)")
+@functools.lru_cache(maxsize=None)   # 뒤에서 도는 작업 스레드(_5_apron_jobs)가 부르므로 st.cache 대신 (화면이 없는 스레드)
 def load_model(name):
     from ultralytics import YOLO
 
@@ -339,9 +340,8 @@ def detect_aerial(model, image, conf, tile_mode="보통"):
     return whole.plot(line_width=2, font_size=12)[:, :, ::-1], pd.DataFrame(rows, columns=["종류", "묶음", "신뢰도", *BOX_COLS]), len(pieces)
 
 
-@st.cache_data(max_entries=24, show_spinner=False)
-def detect_cached(data, model_name, aerial, conf, tile_mode):
-    """사진 내용·설정이 같으면 저장된 탐지 결과를 돌려준다. (박스 그린 이미지, 탐지 표, 조각 수, 너비, 높이, 걸린 초)"""
+def detect_photo(data, model_name, aerial, conf, tile_mode):
+    """사진 한 장 탐지. 뒤에서 도는 작업으로 부른다(결과는 작업 대기열이 저장). (박스 그린 이미지, 탐지 표, 조각 수, 너비, 높이, 걸린 초)"""
     import io
     import time
 
@@ -377,7 +377,7 @@ def _vtype_module():
     return veh_classify
 
 
-@st.cache_resource(show_spinner="차량 종류 모델 불러오는 중... (처음 한 번 1~2분)")
+@functools.lru_cache(maxsize=None)   # 뒤에서 도는 작업 스레드가 부른다. 처음 한 번 1~2분
 def _vtype_model(mode):
     vc = _vtype_module()
     fast = vc.Fast()
@@ -430,45 +430,72 @@ def vehicle_model_info():
 VT_AUTO_MAX = 20   # 차량이 이 이하이면 버튼 없이 '빠르게'로 자동으로 맞힌다 (약 6초 × 20대 = 2분 안쪽)
 
 
+@st.cache_resource
+def job_runner():
+    """오래 걸리는 계산을 뒤에서 차례로 처리하는 대기열 (앱 전체에 하나). 계산 도중 다른 걸 눌러도 끊기지 않는다."""
+    from _5_apron_jobs import JobRunner
+    return JobRunner()
+
+
 def _vt_key(photo_id, mode, veh):
     # 탐지 모델·신뢰도를 바꾸면 차량 상자가 달라지므로 상자 목록까지 키에 넣는다 (옛 결과를 잘못 보여 주지 않게)
     return f"vt_{photo_id}_{mode}_{hashlib.md5(veh[BOX_COLS].round(1).to_numpy().tobytes()).hexdigest()[:8]}"
 
 
-def _vt_run(data, veh, mode):
-    """[(차량 사진, 종류, 확신도)] — veh 순서와 같다."""
+def _vt_job(data, boxes, mode, progress):
+    """뒤에서 도는 작업: [(차량 사진, 종류, 확신도)] — boxes(줄인 사진 기준 상자) 순서와 같다. 8대씩 맞히며 진행률을 알린다."""
     import io
 
+    import numpy as np
     from PIL import Image
 
     vc = _vtype_module()
     image = Image.open(io.BytesIO(data)).convert("RGB")
     s = image.width / _shrink(image).width   # 탐지 상자는 줄인 사진 기준 → 원본 크기로 되돌려 선명하게 자른다
-    pairs = [vc.cut(image, [v * s for v in r[BOX_COLS].tolist()]) for _, r in veh.iterrows()]
+    pairs = [vc.cut(image, [v * s for v in b]) for b in boxes]
+    progress(0, len(pairs))
     model = _vtype_model(mode)
-    with st.spinner(f"차량 {len(pairs)}대 종류 맞히는 중..."):
-        P = model.proba(pairs)
+    P = []
+    for k in range(0, len(pairs), 8):
+        P.append(model.proba(pairs[k:k + 8]))
+        progress(min(k + 8, len(pairs)), len(pairs))
+    P = np.concatenate(P) if P else np.zeros((0, len(model.classes)))
     return [(pairs[k][0], model.classes[int(p.argmax())], float(p.max())) for k, p in enumerate(P)]
 
 
-def vt_current(data, dets, photo_id):
-    """지금 고른 방식의 차량 종류 결과(없으면 None). 차량이 VT_AUTO_MAX 대 이하이고 '빠르게'면 버튼 없이 바로 계산한다."""
+def _vt_submit(data, veh, mode, key, name, retry=False):
+    boxes = [r[BOX_COLS].tolist() for _, r in veh.iterrows()]
+    label = f"{name} 차량 {len(boxes)}대 종류 맞히기"
+    return job_runner().submit(key, functools.partial(_vt_job, data, boxes, mode), "cpu", label, retry=retry)
+
+
+def _vt_state(data, dets, photo_id, name):
+    """(지금 고른 방식, 작업 키, 작업 또는 None). 차량이 VT_AUTO_MAX 대 이하이고 '빠르게'면 버튼 없이 대기열에 넣는다."""
     vc = _vtype_module()
     ok = vc.available()
     veh = dets[dets["묶음"] == "vehicle"].reset_index(drop=True)
     if not ok["fast"] or not len(veh):
-        return None
+        return None, None, None
     modes = [k for k, v in VTYPE_MODES.items() if ok[v]]
     pick = st.session_state.get(f"vt_mode_{photo_id}")
     mode = VTYPE_MODES[pick if pick in modes else modes[0]]
     key = _vt_key(photo_id, mode, veh)
-    if key not in st.session_state and mode == "fast" and len(veh) <= VT_AUTO_MAX:
-        st.session_state[key] = _vt_run(data, veh, mode)
-    return st.session_state.get(key)
+    job = job_runner().get(key)
+    if job is None and mode == "fast" and len(veh) <= VT_AUTO_MAX:
+        job = _vt_submit(data, veh, mode, key, name)
+    return mode, key, job
 
 
-def vehicle_types_section(data, dets, photo_id):
-    """YOLO 가 찾은 차량마다 13종류 중 무엇인지 맞힌다 (ojh/models/veh_classify.py). 모델 파일이 없으면 안내만."""
+def _job_status_text(key, job):
+    if job["status"] == "running":   # 숫자 진행률은 1.5초마다 바뀌는 맨 위 안내(_jobs_watch)에 보인다
+        return "⏳ 처리 중 (진행률은 맨 위 안내에 보여요)"
+    n = job_runner().ahead(key)
+    return f"🕒 대기 중 (앞에 {n}개)" if n else "🕒 곧 시작"
+
+
+def vehicle_types_section(data, dets, photo_id, name, pending):
+    """YOLO 가 찾은 차량마다 13종류 중 무엇인지 맞힌다 (ojh/models/veh_classify.py). 모델 파일이 없으면 안내만.
+    계산은 뒤에서 도는 대기열이 하고, 여기서는 상태와 결과만 보여 준다."""
     vc = _vtype_module()
     ok = vc.available()
     veh = dets[dets["묶음"] == "vehicle"].reset_index(drop=True)
@@ -485,19 +512,28 @@ def vehicle_types_section(data, dets, photo_id):
                                          "CPU 에서 차량 1대 약 20초라 느립니다.")
         mode = VTYPE_MODES[pick]
         key = _vt_key(photo_id, mode, veh)
-        if key not in st.session_state:
+        job = job_runner().get(key)
+        if job is None or job["status"] == "error":
+            if job is not None:
+                st.warning(f"차량 종류 맞히기에 실패했습니다: {job['error']}", icon=":material/error:")
             c2.caption(f"예상 약 {max(1, round(len(veh) * VTYPE_SEC[mode] / 60))}분 (차량 {len(veh)}대)")
-            if not c1.button("차량 종류 맞히기", key=f"vt_btn_{key}", type="primary"):
-                if not ok["accurate"]:
-                    st.caption("정확하게(70%)는 코랩 최종 모델 파일(veh_eva02l_final.pt, 607MB)과 timm 이 있어야 나옵니다.")
-                return
-            st.session_state[key] = _vt_run(data, veh, mode)
-            st.rerun()   # 위쪽 탐지 표도 13종류로 다시 그리게
-        res = st.session_state[key]
+            if c1.button("차량 종류 맞히기" if job is None else "다시 맞히기", key=f"vt_btn_{key}", type="primary",
+                         help="뒤에서 차례로 처리해요. 기다리는 동안 다른 사진을 올리거나 다른 버튼을 눌러도 끊기지 않아요."):
+                _vt_submit(data, veh, mode, key, name, retry=True)
+                st.rerun()   # 진행 상황 표시를 바로 띄우게
+            if not ok["accurate"]:
+                st.caption("정확하게(70%)는 코랩 최종 모델 파일(veh_eva02l_final.pt, 607MB)과 timm 이 있어야 나옵니다.")
+            return
+        if job["status"] != "done":
+            pending.append(key)
+            c2.caption(_job_status_text(key, job))
+            st.caption("뒤에서 처리 중이에요. 다른 사진을 올리거나 버튼을 눌러도 끊기지 않고, 끝나면 사진·표가 저절로 바뀌어요.")
+            return
+        res = job["result"]
         if mode == "fast" and len(veh) <= VT_AUTO_MAX:
-            st.caption(f"차량 {VT_AUTO_MAX}대 이하라 '빠르게'로 자동으로 맞혔어요. 위 탐지 표의 차량도 이 결과로 나눠 보여 줘요.")
+            st.caption(f"차량 {VT_AUTO_MAX}대 이하라 '빠르게'로 자동으로 맞혔어요. 위 사진의 상자와 탐지 표도 이 결과로 바뀌었어요.")
         else:
-            st.caption("위 탐지 표의 차량도 이 결과로 나눠 보여 줘요.")
+            st.caption("위 사진의 상자와 탐지 표도 이 결과로 바뀌었어요.")
         cnt = pd.Series([vc.NAMES.get(t, t) for _, t, _ in res]).value_counts().rename("대수")
         st.dataframe(cnt, width="stretch")
         cols = st.columns(6)
@@ -505,6 +541,59 @@ def vehicle_types_section(data, dets, photo_id):
             cols[k % 6].image(crop, caption=f"{vc.NAMES.get(t, t)} {p:.0%}", width="stretch")
         if len(res) > 36:
             st.caption(f"사진은 처음 36대만 보여 줍니다 (전체 {len(res)}대는 위 표에 셈).")
+
+
+# 사진에 다시 그릴 때 쓰는 글꼴 (한글). 윈도우는 맑은 고딕, 리눅스 배포판은 나눔·Noto CJK 가 있으면 쓰고 없으면 영어 이름
+_FONTS = ["C:/Windows/Fonts/malgun.ttf", "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+          "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"]
+_GROUP_COLORS = {"aircraft": (0, 114, 255), "person": (255, 56, 56), "facility": (140, 140, 140)}
+_TYPE_COLORS = [(255, 157, 0), (0, 200, 120), (180, 80, 255), (255, 90, 170), (0, 190, 210), (230, 200, 0), (120, 160, 40),
+                (255, 120, 60), (90, 110, 255), (200, 60, 60), (60, 160, 255), (160, 100, 60), (100, 100, 100)]
+
+
+@st.cache_data(max_entries=24, show_spinner=False)
+def draw_with_types(data, rows, types):
+    """차량 종류 맞히기 결과로 사진을 다시 그린다. rows: ((종류, 묶음, x1, y1, x2, y2), ...) 줄인 사진 기준,
+    types: 차량 줄 순서대로 (영어 종류, 한글 이름). 비행기·사람 등 다른 상자도 함께 그린다."""
+    import io
+    from pathlib import Path as _P
+
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = _shrink(Image.open(io.BytesIO(data)).convert("RGB"))
+    font_path = next((f for f in _FONTS if _P(f).exists()), None)
+    size = max(12, round(image.width / 110))
+    font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+    draw = ImageDraw.Draw(image)
+    order = sorted({t for t, _ in types})
+    it = iter(types)
+    for kind, group, x1, y1, x2, y2 in rows:
+        if group == "vehicle":
+            en, ko = next(it)
+            text, color = (ko if font_path else en), _TYPE_COLORS[order.index(en) % len(_TYPE_COLORS)]
+        else:
+            text, color = (kind if font_path else group), _GROUP_COLORS.get(group, (255, 255, 255))
+        draw.rectangle((x1, y1, x2, y2), outline=color, width=max(2, size // 6))
+        tb = draw.textbbox((x1, y1), text, font=font)
+        ty = y1 - (tb[3] - tb[1]) - 4 if y1 - (tb[3] - tb[1]) - 4 >= 0 else y1
+        draw.rectangle((x1, ty, x1 + tb[2] - tb[0] + 6, ty + tb[3] - tb[1] + 4), fill=color)
+        draw.text((x1 + 3, ty + 1 - (tb[1] - y1)), text, fill=(255, 255, 255), font=font)
+    return np.asarray(image)
+
+
+@st.fragment(run_every=1.5)
+def _jobs_watch(keys):
+    """뒤에서 도는 작업을 1.5초마다 확인하는 칸. 하나라도 끝나면 화면 전체를 다시 그려 결과를 보여 준다."""
+    runner = job_runner()
+    runner.touch(keys)
+    jobs = [runner.get(k) for k in keys]
+    if any(j is None or j["status"] in ("done", "error") for j in jobs):
+        st.rerun()
+    running = next((j for j in jobs if j["status"] == "running"), None)
+    now = f" · 지금: {running['label']}" + (f" {running['done']}/{running['total']}" if running["total"] else "") if running else ""
+    st.info(f"⏳ 뒤에서 차례로 처리 중: {len(keys)}개 남음{now}. 기다리는 동안 사진을 더 올리거나 버튼을 눌러도 끊기지 않아요.",
+            icon=":material/hourglass_top:")
 
 
 def show_apron_congestion():
@@ -584,6 +673,9 @@ def show_apron_congestion():
                 "수하물 차량·컨테이너 로더·지상전원장치·트럭·승용차·탑승교·차량 아님) 중 무엇인지 맞힙니다. "
                 "'빠르게'(약 60%, 그림 모델 5개 + 로지스틱 회귀)와 '정확하게'(70.6%, 코랩에서 파인튜닝한 EVA02-L CLIP 과 섞기, 느림) 중 고릅니다. "
                 "자세한 정확도는 아래 '차량 종류 모델' 칸에 있습니다.\n"
+                "- **⏳ 뒤에서 차례로 처리**: 사진 탐지·차량 종류 맞히기·AI 자리 수는 뒤에서 도는 대기열이 하나씩 끝까지 처리합니다. "
+                "기다리는 동안 사진을 더 올리거나 다른 버튼을 눌러도 하던 계산이 끊기지 않고, 끝나면 화면이 저절로 바뀝니다. "
+                "차량 종류를 맞히면 사진의 차량 상자에도 종류 이름이 표시되고, 바로 아래 원본 사진과 비교할 수 있습니다.\n"
                 "- **🌉 탑승교로 자리 수 채우기**: '지상조업 장비까지' 모델이 탑승교를 찾으면 탑승교 1개 = 붙는 자리 1개로 보고 자리 수 칸을 미리 채웁니다. "
                 "원격 주기장은 못 세므로, 비행기가 탑승교보다 많으면 채우지 않고 참고로만 알려 줍니다. 가까운 CCTV 사진에서 잘 되고, 넓은 전경에서는 탑승교를 일부만 찾습니다.\n"
                 "- **AI 자리 수 추정**: YOLO 는 '주기장'을 찾지 못하므로, Gemini 가 탑승교·바닥 표시선·줄지은 비행기 사이 빈틈을 보고 "
@@ -596,34 +688,59 @@ def show_apron_congestion():
         vehicle_model_info()
         return
 
+    runner = job_runner()
+    status_slot = st.container()   # 뒤에서 도는 작업 진행 상황 (사진 목록 위에 보인다)
+    pending = []                   # 아직 끝나지 않은 작업 키 → _jobs_watch 가 끝나면 화면을 다시 그린다
     summary = []
     for i, f in enumerate(files):
-        with st.spinner(f"{f.name} 분석 중..."):
-            try:
-                plotted, dets, n_tiles, width, height, elapsed = detect_cached(f.getvalue(), model_name, aerial, conf, tile_mode)
-            except Exception:
-                st.warning(f"{f.name} 은(는) 열 수 없는 사진입니다.")
-                continue
-        counts = counts_of(dets)
-        photo_id = hashlib.md5(f.getvalue()).hexdigest()[:12]
+        data = f.getvalue()
+        photo_id = hashlib.md5(data).hexdigest()[:12]
         ai_key = f"ai_stands_{photo_id}"
-
+        # 탐지는 뒤에서 차례로 한다. 같은 사진·설정이면 저장된 결과를 바로 쓴다
+        dkey = f"det_{photo_id}_{model_name}_{int(aerial)}_{conf}_{tile_mode}"
+        djob = runner.submit(dkey, lambda progress, d=data: detect_photo(d, model_name, aerial, conf, tile_mode),
+                             "cpu", f"{f.name} 탐지")
         st.markdown(f"#### {f.name}")
-        # 차량 종류 결과(있으면, 차량이 적으면 자동 계산) → 오른쪽 탐지 표의 차량을 13종류로 나눠 보여 준다
-        vt_res = vt_current(f.getvalue(), dets, photo_id) if not aerial and counts["vehicle"] else None
+        if djob["status"] == "error":
+            st.warning(f"{f.name} 은(는) 분석하지 못했습니다 ({djob['error']}).")
+            continue
+        if djob["status"] != "done":
+            pending.append(dkey)
+            left, right = st.columns([3, 2])
+            left.image(data, caption="원본 사진", width="stretch")
+            right.info(f"{_job_status_text(dkey, djob)} · 비행기·차량 찾는 중이에요. 다른 사진을 더 올려도 끊기지 않아요.",
+                       icon=":material/hourglass_top:")
+            if i < len(files) - 1:
+                st.divider()
+            continue
+        plotted, dets, n_tiles, width, height, elapsed = djob["result"]
+        counts = counts_of(dets)
+
+        # 차량 종류 결과(있으면, 차량이 적으면 자동으로 대기열에 넣음) → 사진 상자와 오른쪽 탐지 표의 차량을 13종류로 나눠 보여 준다
+        vt_res = None
+        if not aerial and counts["vehicle"]:
+            _, vkey, vjob = _vt_state(data, dets, photo_id, f.name)
+            if vjob is not None and vjob["status"] == "done":
+                vt_res = vjob["result"]
+            elif vjob is not None and vjob["status"] in ("queued", "running"):
+                pending.append(vkey)
         left, right = st.columns([3, 2])
         with right:
             ai = st.session_state.get(ai_key)
+            akey = f"ai_{photo_id}"
+            ajob = runner.get(akey)
+            if not isinstance(ai, dict) and ajob is not None and ajob["status"] in ("done", "error"):
+                st.session_state[ai_key] = ai = ajob["result"] if ajob["status"] == "done" else ajob["error"]
             if not isinstance(ai, dict):
-                btn_slot = st.empty()
-                if btn_slot.button("🤖 AI로 자리 수·장소 알아보기", key=f"ai_btn_{photo_id}", width="stretch",
-                                   help="Gemini 가 사진에 보이는 주기장(빈자리 포함) 수와 장소를 추정합니다. 20~60초 걸리고, 같은 사진은 저장된 결과를 씁니다."):
-                    with st.spinner("Gemini 가 사진을 보고 자리를 세는 중... (20~60초)"):
-                        try:
-                            st.session_state[ai_key] = ai = ai_stands(f.getvalue())
-                            btn_slot.empty()
-                        except Exception as e:
-                            st.session_state[ai_key] = str(e)
+                if ajob is not None and ajob["status"] in ("queued", "running"):
+                    pending.append(akey)
+                    st.info("🤖 Gemini 가 사진을 보고 자리를 세는 중... (20~60초, 뒤에서 처리)", icon=":material/hourglass_top:")
+                elif st.button("🤖 AI로 자리 수·장소 알아보기", key=f"ai_btn_{photo_id}", width="stretch",
+                               help="Gemini 가 사진에 보이는 주기장(빈자리 포함) 수와 장소를 추정합니다. 20~60초 걸리고, 같은 사진은 저장된 결과를 씁니다. "
+                                    "뒤에서 처리하므로 기다리는 동안 다른 버튼을 눌러도 됩니다."):
+                    st.session_state.pop(ai_key, None)
+                    runner.submit(akey, lambda progress, d=data: ai_stands(d), "net", f"{f.name} AI 자리 수", retry=True)
+                    st.rerun()
                 if isinstance(st.session_state.get(ai_key), str):
                     st.warning(st.session_state[ai_key], icon=":material/error:")
             if isinstance(ai, dict):
@@ -664,9 +781,15 @@ def show_apron_congestion():
                         "값": f"{value:.0%}" if stands else f"{value:.1f}점", "등급": f"{icon} {name}",
                         "_rank": (OCC_GRADES if stands else GRADES).index(next(g for g in (OCC_GRADES if stands else GRADES) if g[1] == name))})
 
+        if vt_res:   # 차량 상자에 종류 이름을 써서 다시 그린다
+            names = _vtype_module().NAMES
+            rows = tuple((r["종류"], r["묶음"], *(float(r[c]) for c in BOX_COLS)) for _, r in dets.iterrows())
+            plotted = draw_with_types(data, rows, tuple((t, names.get(t, t)) for _, t, _ in vt_res))
         left.image(plotted, width="stretch")
         left.caption(f"{model_name.replace('.pt', '')} · {width}×{height}"
-                     + (f" · 조각 {n_tiles}개" if n_tiles else "") + f" · {elapsed:.1f}초")
+                     + (f" · 조각 {n_tiles}개" if n_tiles else "") + f" · {elapsed:.1f}초"
+                     + (" · 차량은 종류 맞히기 결과로 표시" if vt_res else ""))
+        left.image(data, caption="원본 사진 (비교용)", width="stretch")
         with right:
             st.metric("혼잡 등급", f"{icon} {name}", detail_text, delta_color="off", border=True)
             if stands and (counts["aircraft"] if parked is None else parked) > stands:
@@ -693,9 +816,14 @@ def show_apron_congestion():
             else:
                 st.caption("찾은 대상이 없습니다. 사진 종류가 맞는지 확인하고, 신뢰도 기준을 낮춰보세요.")
         if not aerial and counts["vehicle"]:
-            vehicle_types_section(f.getvalue(), dets, photo_id)
+            vehicle_types_section(data, dets, photo_id, f.name, pending)
         if i < len(files) - 1:
             st.divider()
+
+    pending = list(dict.fromkeys(pending))
+    if pending:
+        with status_slot:
+            _jobs_watch(pending)
 
     if not aerial and summary:
         vehicle_model_info()   # 차량 종류 모델 설명·정확도표 (사진 분석 뒤에도 볼 수 있게)
