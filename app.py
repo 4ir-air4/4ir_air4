@@ -1,4 +1,4 @@
-"""AERO INSIGHT · 항공 교통 관제·수요 예측 통합 대시보드.   실행: streamlit run app.py
+"""4IR AIR4 · 항공 교통 관제·수요 예측 통합 대시보드.   실행: streamlit run app.py
 
 이 파일은 팀 작업을 한 화면으로 묶는 '껍데기(셸)'만 담당한다. 각자 작업 폴더는 섞지 않는다.
   - ojh/  : 실시간 항공기 지도, 항공 교통량 예측, 전 세계 공항 수요 예측  (메뉴용 래퍼는 ojh/views/)
@@ -21,7 +21,7 @@ from ldh.core.registry import discover
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "ojh"))  # ojh 탭 파일들이 같은 폴더 모듈을 이름으로 import 한다
 
-st.set_page_config(page_title="AERO INSIGHT · 항공 통합 대시보드", page_icon="✈️",
+st.set_page_config(page_title="4IR AIR4 · 항공 통합 대시보드", page_icon="✈️",
                    layout="wide", initial_sidebar_state="auto")  # 넓은 화면은 열고, 휴대폰은 닫힌 채 시작(열려 있으면 본문을 덮음)
 
 # ---------------------------------------------------------------------------
@@ -254,7 +254,7 @@ def sidebar(items, order, current):
     """왼쪽 메뉴: 상단 메뉴와 같은 그룹·순서를 접이식으로 보여 준다. 지금 보고 있는 그룹은 펼쳐 둔다."""
     with st.sidebar:
         st.markdown(
-            '<div class="ai-brand"><div class="logo">AERO <span>INSIGHT</span></div>'
+            '<div class="ai-brand"><div class="logo">4IR <span>AIR4</span></div>'
             '<div class="tag">항공 교통 관제 · 수요 예측 통합 플랫폼</div>'
             '<div class="live"><span class="dot"></span>LIVE TRACKING</div></div>'
             '<div class="ai-menu-title">NAVIGATION</div>',
@@ -291,7 +291,7 @@ def mark_top_section(order, groups, section):
 
 def hero(section, slug, page):
     desc, badges = INFO.get(slug, ("", []))
-    crumb = "<b>AERO INSIGHT</b>" + (f" · {escape(section)}" if section else " · 실시간 관제")
+    crumb = "<b>4IR AIR4</b>" + (f" · {escape(section)}" if section else " · 실시간 관제")
     badge_html = "".join(
         f'<span class="badge{" live" if b == "LIVE" else ""}">{"● " if b == "LIVE" else ""}{escape(b)}</span>' for b in badges)
     st.markdown(
@@ -323,5 +323,5 @@ if getattr(ai_chat, "_loaded_mtime", None) != _ai_mtime:  # 파일이 바뀌었�
 # 페이지 내용보다 먼저 그린다: 오래 걸리는 페이지(YOLO 분석 등)가 도는 동안에도 버튼이 사라지지 않게
 ai_chat.floating_chat()  # 모든 페이지 오른쪽 아래 AI 항공 도우미
 current.run()
-st.markdown('<div class="ai-footer"><span><b>AERO INSIGHT</b> · 항공 교통 관제 · 수요 예측 통합 플랫폼</span>'
+st.markdown('<div class="ai-footer"><span><b>4IR AIR4</b> · 항공 교통 관제 · 수요 예측 통합 플랫폼</span>'
             '<span><b>TEAM 4IR-AIR4</b> · 오정현 · 이동형 · 최효선 · 신정욱</span></div>', unsafe_allow_html=True)
