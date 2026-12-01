@@ -388,11 +388,11 @@ def _vtype_model(mode):
 # 출처: ojh/models/saved/yolo/veh_types/finetune_results.json(코랩 A100 파인튜닝), blend_results.json(veh_blend.py),
 #       class_report_combo.json(veh_report2.py), bb_combo.json(veh_backbones.py). 파일은 git 에 없어 숫자를 여기에 적어 둔다.
 VTYPE_SCORES = [
-    ("🏆 정확하게 (AERO)", "EVA02-L CLIP 파인튜닝 80% + 그림 모델 5개 묶음 20% 섞기", 70.6, "섞는 비율까지 따로 떼어 다시 재면 70.3%. 앱의 모델은 정답 1,479개로 이어 학습한 최신판"),
+    ("🏆 정확하게 (4IR AIR4)", "EVA02-L CLIP 파인튜닝 80% + 그림 모델 5개 묶음 20% 섞기", 70.6, "섞는 비율까지 따로 떼어 다시 재면 70.3%. 앱의 모델은 정답 1,479개로 이어 학습한 최신판"),
     ("큰 모델 앙상블", "EVA02-L CLIP ×2 + EVA02-L MIM + DINOv2-L 평균 (좋은 것부터 더해 가며 고름)", 69.4, "코랩 A100"),
     ("단일 모델 1등", "EVA02-L CLIP (eva02_large_patch14_clip_224.merged2b) 파인튜닝", 68.4, "코랩 A100, 15에폭, 약 22분"),
     ("파인튜닝", "EVA02-L MIM (eva02_large_patch14_224.mim_m38m)", 64.5, ""),
-    ("⚡ 빠르게 (AERO)", "ConvNeXt-T + DINOv2-B + ViT-B(SWAG) + YOLO26x분류 + DINOv2-L 특징 → 로지스틱 회귀", 60.5, "PC, 정답이 30개 늘 때마다 자동 재학습"),
+    ("⚡ 빠르게 (4IR AIR4)", "ConvNeXt-T + DINOv2-B + ViT-B(SWAG) + YOLO26x분류 + DINOv2-L 특징 → 로지스틱 회귀", 60.5, "PC, 정답이 30개 늘 때마다 자동 재학습"),
     ("파인튜닝", "DINOv2-L (vit_large_patch14_dinov2)", 58.7, ""),
     ("파인튜닝", "SigLIP2-B · EVA02-B · ConvNeXtV2-L · ConvNeXt-S/B", 55.0, "54.9~56.6%"),
     ("기준선", "ConvNeXt-Tiny 특징 하나 → 로지스틱 회귀", 49.2, "처음 고르기 화면용 모델"),
@@ -415,11 +415,11 @@ def vehicle_model_info():
             "- **70%까지 온 길**: ConvNeXt-Tiny 특징 49% → 더 좋은 그림 모델 5개 특징 묶기 60.5% → "
             "코랩 GPU(A100)에서 큰 모델 14종 파인튜닝, 1등 EVA02-L CLIP 68.4% → 큰 모델과 묶음 모델 확률 섞기 **70.6%**\n"
             "- **이어 학습 확인**: 정답 1,201개 모델이 처음 본 어려운 새 정답에서 39.6% → 새 정답 일부로 이어 학습하니 51.8% (+12.2%p)")
-        st.dataframe(pd.DataFrame([{"구분": a, "AERO에서 쓰기": "✅ 고를 수 있음" if "(AERO)" in a else "비교 실험 기록",
+        st.dataframe(pd.DataFrame([{"구분": a, "4IR AIR4에서 쓰기": "✅ 고를 수 있음" if "(4IR AIR4)" in a else "비교 실험 기록",
                                     "모델·방법": b, "정확도(%)": c, "비고": d} for a, b, c, d in VTYPE_SCORES]),
                      hide_index=True, width="stretch",
                      column_config={"정확도(%)": st.column_config.ProgressColumn("정확도(%)", min_value=0, max_value=100, format="%.1f")})
-        st.caption("AERO 에서는 ⚡빠르게·🏆정확하게 두 가지를 고를 수 있어요. 나머지는 코랩에서 같은 정답·같은 채점으로 비교한 기록이에요 "
+        st.caption("4IR AIR4 에서는 ⚡빠르게·🏆정확하게 두 가지를 고를 수 있어요. 나머지는 코랩에서 같은 정답·같은 채점으로 비교한 기록이에요 "
                    "(최종 모델 파일을 만들지 않았고, CPU 에서 큰 모델 여러 개는 차량 1대에 1분 가까이 걸려 앱에 넣지 않음).")
         st.caption("종류별 정확도 (단일 1등 EVA02-L CLIP, 5겹 채점)")
         st.bar_chart(pd.Series(VTYPE_PER_CLASS, name="정확도(%)").sort_values(), horizontal=True, height=330)
