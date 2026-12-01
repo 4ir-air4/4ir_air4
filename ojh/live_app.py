@@ -242,6 +242,7 @@ def load_aircraft_data():
 # =========================================================
 
 TRACK_PROXY_PORT = 8765
+TRACK_ROUTE = "/_ojh/track"   # 앱 서버에 붙이는 궤적 주소 (add_track_route)
 TRACK_PROXY_CACHE_SEC = 120
 
 # OpenSky는 한 비행을 여러 조각(track)으로 나눠 저장하고, time=0 으로는 마지막 조각만 준다.
@@ -330,7 +331,8 @@ def merge_track_segments(fetch_segment, live):
     return merged
 
 
-def _make_track_handler(client_id, client_secret):
+def _make_track_fetcher(client_id, client_secret):
+    """icao24 -> (상태 코드, JSON 바이트). 토큰·결과를 기억해 두고, 앱 경로와 로컬 프록시가 함께 쓴다."""
     token_state = {"token": None, "exp": 0.0}
     token_lock = threading.Lock()
     cache = {}
@@ -355,52 +357,62 @@ def _make_track_handler(client_id, client_secret):
             token_state["exp"] = time.time() + max(60, body.get("expires_in", 1800) - 60)
             return token_state["token"]
 
+    def get_track(icao24):
+        icao24 = (icao24 or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{6}", icao24):
+            return 400, b"{}"
+
+        hit = cache.get(icao24)
+        if hit and time.time() - hit[0] < TRACK_PROXY_CACHE_SEC:
+            return hit[1], hit[2]
+
+        def fetch(at):
+            return requests.get(
+                f"{OPENSKY_BASE_URL}/tracks/all",
+                headers={"Authorization": f"Bearer {get_token()}"},
+                params={"icao24": icao24, "time": at},
+                timeout=30,
+            )
+
+        def fetch_segment(at):
+            try:
+                r = fetch(at)
+                return r.json() if r.status_code == 200 else None
+            except Exception:
+                return None
+
+        try:
+            r = fetch(0)
+            status, body = r.status_code, r.content
+            if status == 200:
+                merged = merge_track_segments(fetch_segment, r.json())
+                body = json.dumps(merged).encode("utf-8")
+        except Exception:
+            status, body = 502, b"{}"
+
+        if status in (200, 404):  # 성공/데이터 없음만 캐시 (429·502는 다시 시도)
+            cache[icao24] = (time.time(), status, body)
+        return status, body
+
+    return get_track
+
+
+@st.cache_resource(show_spinner=False)
+def track_fetcher(client_id, client_secret):
+    return _make_track_fetcher(client_id, client_secret)
+
+
+def _make_track_handler(get_track):
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, status, body=b"{}"):
+        def do_GET(self):
+            qs = parse_qs(urlparse(self.path).query)
+            status, body = get_track((qs.get("icao24") or [""])[0])
             self.send_response(status)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-
-        def do_GET(self):
-            qs = parse_qs(urlparse(self.path).query)
-            icao24 = (qs.get("icao24") or [""])[0].lower()
-            if not re.fullmatch(r"[0-9a-f]{6}", icao24):
-                return self._send(400)
-
-            hit = cache.get(icao24)
-            if hit and time.time() - hit[0] < TRACK_PROXY_CACHE_SEC:
-                return self._send(hit[1], hit[2])
-
-            def fetch(at):
-                return requests.get(
-                    f"{OPENSKY_BASE_URL}/tracks/all",
-                    headers={"Authorization": f"Bearer {get_token()}"},
-                    params={"icao24": icao24, "time": at},
-                    timeout=30,
-                )
-
-            def fetch_segment(at):
-                try:
-                    r = fetch(at)
-                    return r.json() if r.status_code == 200 else None
-                except Exception:
-                    return None
-
-            try:
-                r = fetch(0)
-                status, body = r.status_code, r.content
-                if status == 200:
-                    merged = merge_track_segments(fetch_segment, r.json())
-                    body = json.dumps(merged).encode("utf-8")
-            except Exception:
-                status, body = 502, b"{}"
-
-            if status in (200, 404):  # 성공/데이터 없음만 캐시 (429·502는 다시 시도)
-                cache[icao24] = (time.time(), status, body)
-            self._send(status, body)
 
         def log_message(self, *args):
             pass
@@ -410,15 +422,48 @@ def _make_track_handler(client_id, client_secret):
 
 @st.cache_resource(show_spinner=False)
 def start_track_proxy(client_id, client_secret):
+    """예전 방식: 앱을 띄운 PC 의 브라우저만 닿는 로컬 프록시(127.0.0.1:8765). 앱 경로가 안 될 때 대신 쓴다."""
     try:
         server = ThreadingHTTPServer(
             ("127.0.0.1", TRACK_PROXY_PORT),
-            _make_track_handler(client_id, client_secret),
+            _make_track_handler(track_fetcher(client_id, client_secret)),
         )
     except OSError:
         return None  # 이미 실행 중이면(코드 수정 후 재실행 등) 기존 서버를 그대로 사용
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+@st.cache_resource(show_spinner=False)
+def add_track_route(client_id, client_secret):
+    """앱 서버(Streamlit 의 Starlette)에 궤적 주소(TRACK_ROUTE)를 붙인다 (2026-11-30).
+
+    지도는 앱과 같은 주소에서 궤적을 받으므로, 다른 PC·휴대폰·배포 주소(터널, Hugging Face 등)에서 열어도 궤적이 보인다.
+    Streamlit 1.66 은 사용자 경로를 st.App 으로만 공식 지원하는데, 그러면 실행 파일을 바꿔야 해서
+    이미 떠 있는 Starlette 앱을 찾아 맨 앞에 경로를 끼운다. 못 찾으면 False (지도는 로컬 프록시로 대신 시도).
+    """
+    import gc
+
+    try:
+        from starlette.applications import Starlette
+        from starlette.responses import Response
+        from starlette.routing import Route
+    except ImportError:
+        return False
+
+    get_track = track_fetcher(client_id, client_secret)
+
+    def endpoint(request):   # 일반 함수라 Starlette 가 작업 스레드에서 돌린다 (OpenSky 응답을 기다려도 화면이 멈추지 않음)
+        status, body = get_track(request.query_params.get("icao24"))
+        return Response(body, status_code=status, media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
+
+    apps = [o for o in gc.get_objects() if isinstance(o, Starlette)]
+    for app in apps:
+        routes = app.router.routes
+        routes[:] = [r for r in routes if getattr(r, "path", None) != TRACK_ROUTE]   # 코드 수정 후 다시 붙일 때 옛 경로 제거
+        routes.insert(0, Route(TRACK_ROUTE, endpoint, methods=["GET"]))
+    return bool(apps)
 
 
 # =========================================================
@@ -890,6 +935,13 @@ function (row) {
             return 12742 * Math.asin(Math.sqrt(a));
         }
 
+        // 지도는 Streamlit 구성 요소 주소(…/component/…) 안에서 열리므로, 그 앞부분이 앱 주소다
+        // (배포 주소에 붙는 접두사가 있어도 맞게 찾는다)
+        function trackBase() {
+            var p = window.location.pathname, i = p.indexOf('/component/');
+            return window.location.origin + (i >= 0 ? p.slice(0, i + 1) : '/');
+        }
+
         function buildTrack(d) {
             var path = (d && d.path) || [];
             var pts = [];
@@ -939,8 +991,16 @@ function (row) {
         if (hex in window.__acCache.track) {
             showTrack(window.__acCache.track[hex]);
         } else {
-            fetch('http://127.0.0.1:8765/track?icao24=' + encodeURIComponent(hex))
-                .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
+            // 1) 앱과 같은 주소의 궤적 경로(어느 PC·배포 주소에서 열어도 됨) 2) 안 되면 예전 로컬 프록시(앱을 띄운 PC만)
+            var q = '?icao24=' + encodeURIComponent(hex);
+            var get = function (url) {
+                return fetch(url).then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); });
+            };
+            get(trackBase() + '_ojh/track' + q)
+                .catch(function (e) {
+                    if (e.message === 'HTTP 404' || e.message === 'HTTP 429') { throw e; }  // 앱 경로는 됐고 자료가 없거나 한도 초과
+                    return get('http://127.0.0.1:8765/track' + q);
+                })
                 .then(function (d) {
                     var pts = buildTrack(d);
                     window.__acCache.track[hex] = pts;
@@ -1238,7 +1298,7 @@ def show_live_map():
         saved_at = datetime.fromtimestamp(api_timestamp, KST).strftime("%Y-%m-%d %H:%M")
         st.info(
             f"배포 화면에서는 OpenSky 실시간 연결이 막혀 있어 {saved_at} (한국 시각)에 저장한 항공기 위치를 보여 줍니다. "
-            "비행 궤적은 앱을 직접 실행한 PC에서만 볼 수 있습니다."
+            "OpenSky 가 막혀 있어 비행 궤적도 이 배포 화면에서는 볼 수 없습니다."
         )
 
     elif api_timestamp:
@@ -1369,14 +1429,13 @@ def show_live_map():
         folium.Element(legend_html)
     )
 
-    # 실제 이동 궤적(OpenSky tracks)은 브라우저가 이 로컬 프록시(127.0.0.1)를 거쳐 조회한다.
-    # 인증 토큰은 프록시(서버)에만 있고 지도 HTML에는 넣지 않는다.
-    # 프록시가 127.0.0.1이라 앱을 실행한 PC의 브라우저에서만 궤적이 보인다.
-    if not ON_STREAMLIT_CLOUD:  # 배포 서버에서는 OpenSky가 막혀 있고 브라우저도 이 프록시에 닿지 못한다
-        start_track_proxy(
-            get_secret("OPENSKY_CLIENT_ID"),
-            get_secret("OPENSKY_CLIENT_SECRET"),
-        )
+    # 실제 이동 궤적(OpenSky tracks)은 브라우저가 앱 서버의 궤적 주소(/_ojh/track)로 조회한다.
+    # 인증 토큰은 서버에만 있고 지도 HTML에는 넣지 않는다. 앱과 같은 주소라 다른 PC·배포 주소에서도 보인다.
+    # 앱 주소를 붙이지 못하면 예전처럼 로컬 프록시(127.0.0.1, 앱을 띄운 PC 에서만)로 대신 받는다.
+    if not ON_STREAMLIT_CLOUD:  # Streamlit Cloud 에서는 OpenSky 가 막혀 있어 궤적을 받을 수 없다
+        opensky_keys = (get_secret("OPENSKY_CLIENT_ID"), get_secret("OPENSKY_CLIENT_SECRET"))
+        add_track_route(*opensky_keys)
+        start_track_proxy(*opensky_keys)
 
     add_aircraft_markers(
         aircraft_map,

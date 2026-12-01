@@ -15,8 +15,7 @@ lightgbm==4.7.0
 folium==0.20.0
 streamlit-folium==0.27.4
 requests==2.34.2
-# AI 도우미(ojh/_4_ai_chat_tab.py, PR #13). 키는 .streamlit/secrets.toml 의 GEMINI_API_KEY 또는 ANTHROPIC_API_KEY
-anthropic==2.8.0
+# AI 도우미(ojh/_4_ai_chat_tab.py, PR #13). 키는 .streamlit/secrets.toml 의 GEMINI_API_KEY (무료 등급)
 google-genai==3.3.0
 # 계류장 혼잡도(YOLO, ojh/_5_apron_tab.py). torch 는 ultralytics 가 함께 설치한다. GPU 가 없으면 CPU 판이 더 가볍다:
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
@@ -28,3 +27,5 @@ ultralytics-opencv-headless==8.4.215 ; sys_platform == "linux"
 # 윈도우·맥에서는 이 두 줄을 건너뛰고 ultralytics 가 고르는 torch 가 설치된다. 버전은 .venv 와 같다(2.15.0+cpu, 0.29.2+cpu).
 torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl ; sys_platform == "linux" and python_version == "3.12"
 torchvision @ https://download.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl ; sys_platform == "linux" and python_version == "3.12"
+# 계류장 차량 종류 맞히기 '정확하게'(ojh/models/veh_classify.py → veh_final.py, EVA02-L CLIP). 모델 파일이 있을 때만 쓴다
+timm==1.0.15

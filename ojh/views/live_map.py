@@ -10,5 +10,5 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # ojh/
 import streamlit as st  # noqa: E402
 import live_app  # noqa: E402
 
-st.set_page_config(page_title="AERO INSIGHT · 실시간 항공기 지도", page_icon="✈️", layout="wide")  # live_app 이 바꾼 탭 제목 되돌림
+st.set_page_config(page_title="4IR AIR4 · 실시간 항공기 지도", page_icon="✈️", layout="wide")  # live_app 이 바꾼 탭 제목 되돌림
 live_app.show_live_map()
